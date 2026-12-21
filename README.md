@@ -12,6 +12,12 @@ A robust NestJS module for seamless SendGrid email integration, providing an eas
 - 🎭 Email masking support for secure logging
 - 📎 URL-based attachments from any public cloud storage (AWS S3, Google Cloud Storage, Azure Blob, CDN links)
 - 📂 File buffer attachments — send in-memory files (e.g. Multer uploads) directly as email attachments without writing to disk
+- 👥 **Bulk send** with per-recipient personalization, automatically chunked to SendGrid's 1000-recipient limit _(new in 2.2.0)_
+- 🧩 **Type-safe dynamic template data** via generics _(new in 2.2.0)_
+- ⏰ **Scheduled send**, cc/bcc, reply-to, categories, custom args, headers, unsubscribe groups _(new in 2.2.0)_
+- 🔁 **Automatic retries** with exponential backoff on 429 / 5xx _(new in 2.2.0)_
+- 🧪 **Sandbox mode & dry-run mode** for staging, CI and unit tests — no real emails sent _(new in 2.2.0)_
+- ✅ Supports NestJS 10 and 11
 
 ## Installation
 
@@ -75,9 +81,9 @@ export class YourService {
   async sendWelcomeEmail(to: string) {
     await this.sendgridService.sendEmailFromTemplate({
       to,
-      from: 'your@email.com',
-      templateId: 'your-template-id',
-      dynamicTemplateData: {
+      from: 'your@email.com', // optional, falls back to defaultFromEmail
+      template: 'd-your-template-id',
+      data: {
         name: 'John Doe',
       },
     });
@@ -244,6 +250,126 @@ await sendgridService.sendEmailCustomText({
 });
 ```
 
+### New in v2.2.0
+
+#### Type-safe dynamic template data
+
+`EmailParams`, `sendEmailFromTemplate` and `sendEmailUsingFileAttachment` accept an optional generic so the compiler checks your template variables. Without the generic, everything behaves exactly as before (`Record<string, any>`).
+
+```typescript
+interface WelcomeTemplate {
+  name: string;
+  plan: 'free' | 'pro';
+}
+
+await sendgridService.sendEmailFromTemplate<WelcomeTemplate>({
+  to: 'jane@example.com',
+  template: 'd-welcome',
+  data: { name: 'Jane', plan: 'pro' }, // ✅ type-checked
+});
+```
+
+#### cc, bcc, reply-to, categories, custom args, scheduling
+
+All SendGrid-based methods (`sendEmailFromTemplate`, `sendEmailCustomHtmlBody`, `sendEmailCustomText`, `sendEmailUsingFileAttachment`, `sendBulkEmail`) accept these optional fields. They are only added to the request when you set them.
+
+```typescript
+await sendgridService.sendEmailCustomHtmlBody({
+  to: 'customer@example.com',
+  cc: 'account-manager@example.com',
+  bcc: ['audit@example.com'],
+  replyTo: 'support@example.com',
+  subject: 'Your invoice',
+  html: '<p>Thanks for your order!</p>',
+  categories: ['invoice'], // shows up in SendGrid stats
+  customArgs: { orderId: '1234' }, // returned in event webhooks
+  sendAt: new Date(Date.now() + 60 * 60 * 1000), // schedule (Date or UNIX seconds, max 72h ahead)
+  headers: { 'X-Entity-Ref-ID': '1234' },
+  asm: { groupId: 42 }, // unsubscribe group
+});
+```
+
+| Field        | Type                       | Description                                                        |
+| ------------ | -------------------------- | ------------------------------------------------------------------ |
+| `cc`         | `string \| string[]`       | CC recipients (validated)                                          |
+| `bcc`        | `string \| string[]`       | BCC recipients (validated)                                         |
+| `replyTo`    | `string`                   | Reply-To address (falls back to the `defaultReplyTo` module option) |
+| `categories` | `string[]`                 | SendGrid categories for analytics                                  |
+| `customArgs` | `Record<string, string>`   | Custom args echoed back in event webhooks                          |
+| `sendAt`     | `Date \| number`           | Scheduled send time (`Date` or UNIX timestamp in seconds)          |
+| `headers`    | `Record<string, string>`   | Custom headers                                                     |
+| `asm`        | `{ groupId, groupsToDisplay? }` | Unsubscribe group (Advanced Suppression Manager)              |
+| `batchId`    | `string`                   | Batch id, lets you cancel/pause scheduled sends                    |
+| `ipPoolName` | `string`                   | IP pool to send from                                               |
+
+`sendEmailWithUrlAttachment` (SMTP) supports `cc`, `bcc`, `replyTo` and `headers`.
+
+#### `sendBulkEmail(params: BulkEmailParams)`
+
+Send one individual email per recipient using SendGrid personalizations — recipients never see each other, each one can get their own template data, subject and custom args, and large lists are automatically split into requests of at most 1000 recipients.
+
+```typescript
+const result = await sendgridService.sendBulkEmail<{ name: string; product: string }>({
+  template: 'd-newsletter',
+  data: { product: 'Widget Pro' }, // shared by everyone
+  categories: ['newsletter'],
+  recipients: users.map((u) => ({
+    to: u.email,
+    data: { name: u.firstName }, // merged with the shared data
+    customArgs: { userId: String(u.id) },
+  })),
+});
+
+// => { total: 2500, batches: 3, succeeded: 2500, failed: [] }
+```
+
+| Option        | Type                | Default | Description                                                                                 |
+| ------------- | ------------------- | ------- | ------------------------------------------------------------------------------------------- |
+| `recipients`  | `BulkRecipient[]`   | —       | `{ to, cc?, bcc?, data?, subject?, customArgs?, sendAt?, headers? }` per recipient          |
+| `template` / `html` / `text` | `string` | — | Email body (one is required)                                                            |
+| `batchSize`   | `number`            | `1000`  | Max recipients (to + cc + bcc) per API request (clamped to 1000)                            |
+| `stopOnError` | `boolean`           | `false` | Throw on the first failed batch instead of continuing and reporting it in `result.failed`   |
+
+All other `EmailParams` fields (`subject`, `from`, `attachments`, `categories`, `replyTo`, `sendAt`, ...) are shared by all recipients. Failed batches are reported with their (masked, if masking is on) recipients, error message and HTTP status code.
+
+#### Automatic retries
+
+Turn on retries for transient failures (HTTP 429, 5xx, connection resets). Uses exponential backoff with jitter and honours SendGrid's `Retry-After` header. 4xx errors are never retried. Retries are **off** unless you configure them.
+
+```typescript
+SendgridModule.register({
+  apiKey: process.env.SENDGRID_API_KEY,
+  defaultFromEmail: 'noreply@example.com',
+  retry: { retries: 3, initialDelayMs: 500, maxDelayMs: 10_000 }, // or simply `retry: {}`
+});
+```
+
+#### Sandbox mode and dry-run mode (testing)
+
+- `sandboxMode: true` — requests go to SendGrid and are fully validated (API key, template id, payload), but **nothing is delivered**. Great for staging and CI smoke tests.
+- `dryRun: true` — **no network call at all**. Messages are logged and kept in memory so you can assert on them in unit / e2e tests.
+
+```typescript
+// app.module.ts
+SendgridModule.register({
+  apiKey: process.env.SENDGRID_API_KEY,
+  defaultFromEmail: 'noreply@example.com',
+  dryRun: process.env.NODE_ENV === 'test',
+  sandboxMode: process.env.NODE_ENV === 'staging',
+});
+
+// some.e2e-spec.ts
+const sendgrid = app.get(SendgridService);
+await request(app.getHttpServer()).post('/signup').send({ email: 'jane@example.com' });
+
+const [mail] = sendgrid.getDryRunMessages();
+expect(mail.templateId).toBe('d-welcome');
+expect(mail.to).toBe('jane@example.com');
+sendgrid.clearDryRunMessages();
+```
+
+> `sendEmailWithUrlAttachment` uses SMTP, which has no sandbox equivalent, so it is **skipped** (not sent) when either `sandboxMode` or `dryRun` is enabled, and resolves with a placeholder result.
+
 ### Sending Emails with URL Attachments
 
 > **⚠ Breaking Change (v2.x):** The method `sendEmailWithS3Attachment` has been renamed to
@@ -285,29 +411,52 @@ The method returns a Promise that resolves to the Nodemailer send result object.
 
 ## Configuration Options
 
-| Option      | Type     | Description                  |
-| ----------- | -------- | ---------------------------- |
-| apiKey      | string   | Your SendGrid API key        |
-| defaultFrom | string?  | Default sender email address |
-| sandboxMode | boolean? | Enable SendGrid sandbox mode |
-| masking     | boolean? | Enable email masking in logs |
+| Option             | Type                    | Default     | Description                                                                         |
+| ------------------ | ----------------------- | ----------- | ----------------------------------------------------------------------------------- |
+| `apiKey`           | `string`                | —           | Your SendGrid API key                                                               |
+| `defaultFromEmail` | `string`                | —           | Default sender email address                                                        |
+| `masking`          | `boolean`               | `false`     | Mask email addresses in logs                                                        |
+| `isGlobal`         | `boolean`               | `false`     | Register the module globally                                                        |
+| `defaultReplyTo`   | `string`                | —           | Default Reply-To for every email _(2.2.0)_                                           |
+| `sandboxMode`      | `boolean`               | `false`     | SendGrid sandbox mode: validate but don't deliver _(2.2.0)_                          |
+| `dryRun`           | `boolean`               | `false`     | Don't call SendGrid at all; record messages for tests _(2.2.0)_                      |
+| `retry`            | `SendgridRetryOptions`  | disabled    | `{ retries?, initialDelayMs?, maxDelayMs?, factor? }` — retry 429/5xx _(2.2.0)_       |
+
+The `SENDGRID_OPTIONS` injection token is exported, so you can read or override the resolved options in tests.
 
 ## Error Handling
 
-The service throws typed errors that you can catch and handle:
+- Invalid input (bad recipient/sender/cc/bcc/replyTo addresses, missing attachments, invalid `sendAt`) throws a NestJS `BadRequestException` **before** any request is made.
+- Errors returned by SendGrid are re-thrown unchanged (a `ResponseError` from `@sendgrid/mail` with `code` = HTTP status and `response.body` with details), after any configured retries.
 
 ```typescript
+import { BadRequestException } from '@nestjs/common';
+
 try {
   await sendgridService.sendEmailFromTemplate(params);
 } catch (error) {
-  if (error instanceof SendGridError) {
-    // Handle SendGrid specific errors
+  if (error instanceof BadRequestException) {
+    // invalid input
+  } else if (error?.code === 401 || error?.code === 403) {
+    // API key / sender identity problem
+  } else {
+    // other SendGrid / network error — error.response?.body has details
   }
-  // Handle other errors
 }
 ```
 
 ## Migration Guide
+
+### v2.1.x → v2.2.0
+
+**No breaking changes.** All existing code keeps working without modification, and with no new options set the requests sent to SendGrid are identical to v2.1.x.
+
+- New optional `EmailParams` fields: `cc`, `bcc`, `replyTo`, `categories`, `customArgs`, `sendAt`, `headers`, `asm`, `batchId`, `ipPoolName`.
+- New optional module options: `defaultReplyTo`, `sandboxMode`, `dryRun`, `retry`.
+- New methods: `sendBulkEmail()`, `getDryRunMessages()`, `clearDryRunMessages()`.
+- `EmailParams<TData>` and the template methods accept an optional generic for typed template data (defaults to `Record<string, any>`).
+- New exports: `SENDGRID_OPTIONS`, `SENDGRID_MAX_RECIPIENTS_PER_REQUEST`, `BulkEmailParams`, `BulkRecipient`, `BulkEmailResult`, `BulkEmailBatchFailure`, `SendgridRetryOptions`.
+- Peer dependencies widened to support NestJS 10 **and** 11.
 
 ### v2.0.x → v2.1.x
 
@@ -398,6 +547,12 @@ The parameters and return value are identical — only the method name changed.
 ## Contributing
 
 We welcome contributions! Please feel free to submit a Pull Request.
+
+```bash
+npm install
+npm test        # jest unit tests (SendGrid is mocked — no emails are sent)
+npm run build
+```
 
 ## License
 
