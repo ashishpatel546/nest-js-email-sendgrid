@@ -3,6 +3,12 @@
 All notable changes to this project are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.2.1] - 2026-12-22
+
+### Fixed
+
+- With `masking: true`, a malformed recipient address (for example `"not-an-email"`, no `@`) made the send methods throw a `TypeError` while writing the log line, before validation ran. They now reject with `BadRequestException` (HTTP 400) as they do with masking off. Malformed values are logged as `***`. Masking of valid addresses is unchanged.
+
 ## [2.2.0] - 2026-12-21
 
 No breaking changes. With no new options set, requests sent to SendGrid are identical to 2.1.x.

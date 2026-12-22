@@ -1,6 +1,6 @@
 {
   "name": "@sologence/nest-js-email-sendgrid",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "NestJS SendGrid email integration: templates, attachments, bulk send, scheduling, retries, sandbox & dry-run",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
